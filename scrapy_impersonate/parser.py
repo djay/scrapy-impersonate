@@ -1,7 +1,10 @@
 import base64
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from curl_cffi import CurlOpt
+try:
+    from curl_cffi import CurlOpt
+except ImportError:
+    CurlOpt = None
 from scrapy.http.request import Request
 
 

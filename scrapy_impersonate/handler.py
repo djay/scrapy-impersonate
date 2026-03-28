@@ -1,7 +1,7 @@
+import logging
 import time
 from typing import Type, TypeVar
 
-from curl_cffi.requests import AsyncSession
 from scrapy.core.downloader.handlers.http11 import (
     HTTP11DownloadHandler as HTTPDownloadHandler,
 )
@@ -11,11 +11,44 @@ from scrapy.http.request import Request
 from scrapy.http.response import Response
 from scrapy.responsetypes import responsetypes
 from scrapy.spiders import Spider
-from scrapy.utils.defer import deferred_f_from_coro_f
+from scrapy.utils.defer import deferred_f_from_coro_f, maybe_deferred_to_future
 from scrapy.utils.reactor import verify_installed_reactor
 from twisted.internet.defer import Deferred
 
-from scrapy_impersonate.parser import CurlOptionsParser, RequestParser
+from scrapy_impersonate.parser import RequestParser
+
+logger = logging.getLogger(__name__)
+
+# Map curl_cffi browser names to primp browser names
+PRIMP_BROWSER_MAP = {
+    "chrome110": "chrome_145",
+    "chrome120": "chrome_145",
+    "chrome": "chrome_145",
+    "safari15_5": "safari_18.5",
+    "safari": "safari_18.5",
+    "firefox": "firefox_140",
+    "edge": "edge_144",
+}
+DEFAULT_PRIMP_BROWSER = "chrome_145"
+
+try:
+    import primp
+    HAS_PRIMP = True
+    logger.info("Using primp for TLS impersonation")
+except ImportError:
+    HAS_PRIMP = False
+
+if not HAS_PRIMP:
+    try:
+        from curl_cffi.requests import AsyncSession
+        from curl_cffi import CurlOpt
+        from scrapy_impersonate.parser import CurlOptionsParser
+        HAS_CURL_CFFI = True
+        logger.info("Using curl_cffi for TLS impersonation")
+    except ImportError:
+        HAS_CURL_CFFI = False
+else:
+    HAS_CURL_CFFI = False
 
 ImpersonateHandler = TypeVar("ImpersonateHandler", bound="ImpersonateDownloadHandler")
 
@@ -28,41 +61,109 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
             super().__init__(crawler=crawler)
 
         verify_installed_reactor("twisted.internet.asyncioreactor.AsyncioSelectorReactor")
+        self._download_timeout = crawler.settings.getfloat("DOWNLOAD_TIMEOUT", 180)
+        self._primp_client: primp.AsyncClient | None = None if HAS_PRIMP else None
 
     @classmethod
     def from_crawler(cls: Type[ImpersonateHandler], crawler: Crawler) -> ImpersonateHandler:
         return cls(crawler)
 
-    def download_request(self, request: Request, spider: Spider) -> Deferred:
-        if request.meta.get("impersonate"):
-            return self._download_request(request)
+    def download_request(self, request: Request, spider: Spider = None) -> Deferred:
+        # Default to impersonate unless explicitly disabled with meta={'impersonate': False}
+        if request.meta.get("impersonate") is not False:
+            if "impersonate" not in request.meta:
+                request.meta["impersonate"] = "chrome110"
+            if HAS_PRIMP:
+                return self._download_primp(request)
+            elif HAS_CURL_CFFI:
+                return self._download_curl_cffi(request)
 
-        try:
-            return super().download_request(request, spider)
-        except TypeError:
-            return super().download_request(request)
+        return self._fallback_download(request, spider)
 
     @deferred_f_from_coro_f
-    async def _download_request(self, request: Request) -> Response:
-        curl_options = CurlOptionsParser(request.copy()).as_dict()
+    async def _fallback_download(self, request: Request, spider: Spider = None) -> Response:
+        import asyncio
+        try:
+            result = super().download_request(request, spider)
+        except TypeError:
+            result = super().download_request(request)
+        if asyncio.iscoroutine(result):
+            return await result
+        return await maybe_deferred_to_future(result)
 
-        async with AsyncSession(max_clients=1, curl_options=curl_options) as client:
-            request_args = RequestParser(request).as_dict()
+    @deferred_f_from_coro_f
+    async def _download_primp(self, request: Request) -> Response:
+        browser = request.meta.get("impersonate", "chrome110")
+        primp_browser = PRIMP_BROWSER_MAP.get(browser, DEFAULT_PRIMP_BROWSER)
+        timeout = request.meta.get("download_timeout", self._download_timeout)
+
+        try:
+            client = primp.AsyncClient(
+                impersonate=primp_browser,
+                timeout=timeout,
+                follow_redirects=False,
+            )
+
+            headers = request.headers.to_unicode_dict()
             start_time = time.time()
-            response = await client.request(**request_args)
+            response = await client.request(
+                method=request.method,
+                url=request.url,
+                headers=dict(headers),
+                content=request.body if request.body else None,
+            )
             download_latency = time.time() - start_time
 
-        headers = Headers(response.headers.multi_items())
+            return self._build_response(request, response, download_latency)
+        except primp.PrimpError as e:
+            if not isinstance(e, (primp.DecodeError, primp.ConnectError)):
+                raise e.with_traceback(None)
+            # DecodeError/ConnectError — retry with standard downloader
+            logger.warning(f"primp failed for {request.url}, retrying with fallback: {e}")
+            import asyncio
+            request.meta["impersonate"] = False
+            try:
+                result = super().download_request(request)
+                if asyncio.iscoroutine(result):
+                    return await result
+                return await maybe_deferred_to_future(result)
+            except Exception as fallback_err:
+                raise fallback_err.with_traceback(None)
+
+    @deferred_f_from_coro_f
+    async def _download_curl_cffi(self, request: Request) -> Response:
+        curl_options = CurlOptionsParser(request.copy()).as_dict()
+        timeout = request.meta.get("download_timeout", self._download_timeout)
+        curl_options[CurlOpt.CONNECTTIMEOUT] = int(timeout)
+        curl_options[CurlOpt.DNS_CACHE_TIMEOUT] = 300
+        curl_options[CurlOpt.DNS_SERVERS] = "8.8.8.8,1.1.1.1"
+
+        async with AsyncSession(max_clients=1, curl_options=curl_options) as session:
+            request_args = RequestParser(request).as_dict()
+            request_args["timeout"] = timeout
+            start_time = time.time()
+            response = await session.request(**request_args)
+        download_latency = time.time() - start_time
+
+        return self._build_response(request, response, download_latency)
+
+    def _build_response(self, request: Request, response, download_latency: float) -> Response:
+        raw_headers = response.headers.multi_items() if hasattr(response.headers, 'multi_items') else list(response.headers.items())
+        # primp loses duplicate Set-Cookie headers; reconstruct from cookies
+        if hasattr(response, 'cookies') and response.cookies and not hasattr(response.headers, 'multi_items'):
+            raw_headers = [(k, v) for k, v in raw_headers if k.lower() != 'set-cookie']
+            raw_headers.extend(('Set-Cookie', f'{name}={value}') for name, value in response.cookies.items())
+        headers = Headers(raw_headers)
         headers.pop("Content-Encoding", None)
 
         respcls = responsetypes.from_args(
             headers=headers,
-            url=response.url,
+            url=str(response.url),
             body=response.content,
         )
 
         resp = respcls(
-            url=response.url,
+            url=str(response.url),
             status=response.status_code,
             headers=headers,
             body=response.content,
