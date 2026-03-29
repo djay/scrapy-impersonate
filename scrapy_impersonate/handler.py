@@ -38,6 +38,25 @@ try:
 except ImportError:
     HAS_PRIMP = False
 
+
+def build_headers(response):
+    """Build Scrapy Headers from a primp/curl_cffi response, preserving duplicate Set-Cookie."""
+    raw_headers = response.headers.multi_items() if hasattr(response.headers, 'multi_items') else list(response.headers.items())
+    if hasattr(response, 'cookies') and response.cookies and not hasattr(response.headers, 'multi_items'):
+        raw_headers = [(k, v) for k, v in raw_headers if k.lower() != 'set-cookie']
+        raw_headers.extend(('Set-Cookie', f'{name}={value}') for name, value in response.cookies.items())
+    return Headers(raw_headers)
+
+
+async def async_fetch(url: str, timeout: int = 60, browser: str = None) -> 'primp.Response':
+    """Async fetch using primp with TLS impersonation. Reusable outside Scrapy."""
+    client = primp.AsyncClient(
+        impersonate=browser or DEFAULT_PRIMP_BROWSER,
+        timeout=timeout,
+        follow_redirects=True,
+    )
+    return await client.get(url)
+
 if not HAS_PRIMP:
     try:
         from curl_cffi.requests import AsyncSession
@@ -148,12 +167,7 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
         return self._build_response(request, response, download_latency)
 
     def _build_response(self, request: Request, response, download_latency: float) -> Response:
-        raw_headers = response.headers.multi_items() if hasattr(response.headers, 'multi_items') else list(response.headers.items())
-        # primp loses duplicate Set-Cookie headers; reconstruct from cookies
-        if hasattr(response, 'cookies') and response.cookies and not hasattr(response.headers, 'multi_items'):
-            raw_headers = [(k, v) for k, v in raw_headers if k.lower() != 'set-cookie']
-            raw_headers.extend(('Set-Cookie', f'{name}={value}') for name, value in response.cookies.items())
-        headers = Headers(raw_headers)
+        headers = build_headers(response)
         headers.pop("Content-Encoding", None)
 
         respcls = responsetypes.from_args(
