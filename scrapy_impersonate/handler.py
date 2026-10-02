@@ -13,7 +13,7 @@ from scrapy.responsetypes import responsetypes
 from scrapy.spiders import Spider
 from scrapy.utils.defer import deferred_f_from_coro_f, maybe_deferred_to_future
 from scrapy.utils.reactor import verify_installed_reactor
-from twisted.internet.defer import Deferred
+from twisted.internet.defer import CancelledError, Deferred
 
 from scrapy_impersonate.parser import RequestParser
 
@@ -56,6 +56,63 @@ async def async_fetch(url: str, timeout: int = 60, browser: str = None) -> 'prim
         follow_redirects=True,
     )
     return await client.get(url)
+
+class SizeLimit:
+    """DOWNLOAD_MAXSIZE / DOWNLOAD_WARNSIZE accounting with scrapy's HTTP11
+    handler messages, shared by every reader that streams a body: cancel on
+    a Content-Length over maxsize before reading, cancel once the bytes
+    received pass it, warn once past warnsize. 0 disables either."""
+
+    def __init__(self, url: str, maxsize: int, warnsize: int, content_length: int | None):
+        self.url = url
+        self.maxsize = maxsize
+        self.warnsize = warnsize
+        self.received = 0
+        self.warned = False
+        if content_length is None:
+            return
+        if maxsize and content_length > maxsize:
+            raise CancelledError(
+                f"Cancelling download of {url}: expected response size "
+                f"({content_length}) larger than download max size ({maxsize}).")
+        if warnsize and content_length > warnsize:
+            self.warned = True
+            logger.warning(
+                f"Expected response size ({content_length}) larger than download "
+                f"warn size ({warnsize}) in request {url}.")
+
+    def add(self, chunk: bytes) -> None:
+        self.received += len(chunk)
+        if self.maxsize and self.received > self.maxsize:
+            raise CancelledError(
+                f"Received ({self.received}) bytes larger than download max size "
+                f"({self.maxsize}) in request {self.url}.")
+        if self.warnsize and self.received > self.warnsize and not self.warned:
+            self.warned = True
+            logger.warning(
+                f"Received more bytes than download warn size ({self.warnsize}) "
+                f"in request {self.url}.")
+
+
+def content_length(headers) -> int | None:
+    value = headers.get("content-length")
+    return None if value is None else int(value)
+
+
+async def read_limited(stream, request: Request, maxsize: int, warnsize: int) -> bytes:
+    """Read a primp async stream under SizeLimit; request.meta
+    download_maxsize / download_warnsize override the defaults, as in
+    scrapy's HTTP11 handler."""
+    limit = SizeLimit(request.url,
+                      request.meta.get("download_maxsize", maxsize),
+                      request.meta.get("download_warnsize", warnsize),
+                      content_length(stream.headers))
+    chunks: list[bytes] = []
+    async for chunk in stream.aiter_bytes():
+        limit.add(chunk)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 if not HAS_PRIMP:
     try:
@@ -130,10 +187,16 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
                 url=request.url,
                 headers=dict(headers),
                 content=request.body if request.body else None,
+                stream=True,
             )
+            try:
+                body = await read_limited(
+                    response, request, self._default_maxsize, self._default_warnsize)
+            finally:
+                await response.aclose()
             download_latency = time.time() - start_time
 
-            return self._build_response(request, response, download_latency)
+            return self._build_response(request, response, download_latency, body)
         except primp.PrimpError as e:
             if not isinstance(e, (primp.DecodeError, primp.ConnectError)):
                 raise e.with_traceback(None)
@@ -164,23 +227,24 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
             response = await session.request(**request_args)
         download_latency = time.time() - start_time
 
-        return self._build_response(request, response, download_latency)
+        return self._build_response(request, response, download_latency, response.content)
 
-    def _build_response(self, request: Request, response, download_latency: float) -> Response:
+    def _build_response(self, request: Request, response, download_latency: float,
+                        body: bytes) -> Response:
         headers = build_headers(response)
         headers.pop("Content-Encoding", None)
 
         respcls = responsetypes.from_args(
             headers=headers,
             url=str(response.url),
-            body=response.content,
+            body=body,
         )
 
         resp = respcls(
             url=str(response.url),
             status=response.status_code,
             headers=headers,
-            body=response.content,
+            body=body,
             flags=["impersonate"],
             request=request,
         )
