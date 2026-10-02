@@ -104,19 +104,29 @@ def content_length(headers) -> int | None:
     return None if value is None else int(value)
 
 
-async def read_limited(stream, request: Request, maxsize: int, warnsize: int) -> bytes:
-    """Read a primp async stream under SizeLimit; request.meta
-    download_maxsize / download_warnsize override the defaults, as in
-    scrapy's HTTP11 handler."""
-    limit = SizeLimit(request.url,
-                      request.meta.get("download_maxsize", maxsize),
+async def read_limited(stream, request: Request, maxsize: int, warnsize: int
+                       ) -> tuple[bytes, bool]:
+    """Read a primp async stream, warning once past warnsize (SizeLimit).
+    Past maxsize keep the first maxsize bytes and stop reading: unlike
+    scrapy's HTTP11 handler, which cancels, a truncated page can still be
+    fingerprinted (its <head> survives) while memory stays bounded.
+    request.meta download_maxsize / download_warnsize override the
+    defaults. Returns (body, truncated)."""
+    maxsize = request.meta.get("download_maxsize", maxsize)
+    limit = SizeLimit(request.url, 0,
                       request.meta.get("download_warnsize", warnsize),
                       content_length(stream.headers))
     chunks: list[bytes] = []
     async for chunk in stream.aiter_bytes():
+        if maxsize and limit.received + len(chunk) > maxsize:
+            chunks.append(chunk[:maxsize - limit.received])
+            logger.warning(
+                f"Response truncated at download max size ({maxsize}) "
+                f"in request {request}.")
+            return b"".join(chunks), True
         limit.add(chunk)
         chunks.append(chunk)
-    return b"".join(chunks)
+    return b"".join(chunks), False
 
 
 if not HAS_PRIMP:
@@ -195,13 +205,14 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
                 stream=True,
             )
             try:
-                body = await read_limited(
+                body, truncated = await read_limited(
                     response, request, self._default_maxsize, self._default_warnsize)
             finally:
                 await response.aclose()
             download_latency = time.time() - start_time
 
-            return self._build_response(request, response, download_latency, body)
+            return self._build_response(request, response, download_latency, body,
+                                        ["truncated"] if truncated else [])
         except primp.PrimpError as e:
             if not isinstance(e, (primp.DecodeError, primp.ConnectError)):
                 raise e.with_traceback(None)
@@ -232,10 +243,10 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
             response = await session.request(**request_args)
         download_latency = time.time() - start_time
 
-        return self._build_response(request, response, download_latency, response.content)
+        return self._build_response(request, response, download_latency, response.content, [])
 
     def _build_response(self, request: Request, response, download_latency: float,
-                        body: bytes) -> Response:
+                        body: bytes, flags: list[str]) -> Response:
         headers = build_headers(response)
         headers.pop("Content-Encoding", None)
 
@@ -250,7 +261,7 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
             status=response.status_code,
             headers=headers,
             body=body,
-            flags=["impersonate"],
+            flags=["impersonate"] + flags,
             request=request,
         )
 
