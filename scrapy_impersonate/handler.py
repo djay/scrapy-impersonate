@@ -57,6 +57,11 @@ async def async_fetch(url: str, timeout: int = 60, browser: str = None) -> 'prim
     )
     return await client.get(url)
 
+class DownloadSizeExceeded(CancelledError):
+    """A body over its max size: a fixed fact about the response, unlike a
+    timeout or connection error, so callers must not treat it as transient."""
+
+
 class SizeLimit:
     """DOWNLOAD_MAXSIZE / DOWNLOAD_WARNSIZE accounting with scrapy's HTTP11
     handler messages, shared by every reader that streams a body: cancel on
@@ -72,7 +77,7 @@ class SizeLimit:
         if content_length is None:
             return
         if maxsize and content_length > maxsize:
-            raise CancelledError(
+            raise DownloadSizeExceeded(
                 f"Cancelling download of {url}: expected response size "
                 f"({content_length}) larger than download max size ({maxsize}).")
         if warnsize and content_length > warnsize:
@@ -84,7 +89,7 @@ class SizeLimit:
     def add(self, chunk: bytes) -> None:
         self.received += len(chunk)
         if self.maxsize and self.received > self.maxsize:
-            raise CancelledError(
+            raise DownloadSizeExceeded(
                 f"Received ({self.received}) bytes larger than download max size "
                 f"({self.maxsize}) in request {self.url}.")
         if self.warnsize and self.received > self.warnsize and not self.warned:
