@@ -214,10 +214,10 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
             return self._build_response(request, response, download_latency, body,
                                         ["truncated"] if truncated else [])
         except primp.PrimpError as e:
-            if not isinstance(e, (primp.DecodeError, primp.ConnectError)):
-                raise e.with_traceback(None)
-            # DecodeError/ConnectError — retry with standard downloader. Only a fetch with no
-            # result at all is a warning (user 2026-11-04): the fallback reads the page.
+            # Any primp failure is retried with the standard downloader: a result matters more
+            # than the impersonation (user 2026-11-04) - primp 2's RequestError 'malformed
+            # headers' was not retried and lost every https live page. Only a fetch with no
+            # result at all is a warning: the fallback reads the page.
             logger.info(f"primp failed for {request.url}, retrying with fallback: {e}")
             import asyncio
             request.meta["impersonate"] = False
