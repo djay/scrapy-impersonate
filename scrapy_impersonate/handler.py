@@ -216,8 +216,9 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
         except primp.PrimpError as e:
             if not isinstance(e, (primp.DecodeError, primp.ConnectError)):
                 raise e.with_traceback(None)
-            # DecodeError/ConnectError — retry with standard downloader
-            logger.warning(f"primp failed for {request.url}, retrying with fallback: {e}")
+            # DecodeError/ConnectError — retry with standard downloader. Only a fetch with no
+            # result at all is a warning (user 2026-11-04): the fallback reads the page.
+            logger.info(f"primp failed for {request.url}, retrying with fallback: {e}")
             import asyncio
             request.meta["impersonate"] = False
             try:
@@ -226,6 +227,8 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
                     return await result
                 return await maybe_deferred_to_future(result)
             except Exception as fallback_err:
+                logger.warning(f"primp and the fallback both failed for {request.url}: "
+                               f"primp {e}; fallback {fallback_err!r}")
                 raise fallback_err.with_traceback(None)
 
     @deferred_f_from_coro_f
