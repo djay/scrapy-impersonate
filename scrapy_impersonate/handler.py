@@ -189,10 +189,14 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
         timeout = request.meta.get("download_timeout", self._download_timeout)
 
         try:
+            # verify=False: we read the page whatever its certificate says, as the standard
+            # downloader (the fallback) does - an expired or misnamed one failed primp and
+            # fetched the page twice (user 2026-11-04).
             client = primp.AsyncClient(
                 impersonate=primp_browser,
                 timeout=timeout,
                 follow_redirects=False,
+                verify=False,
             )
 
             headers = request.headers.to_unicode_dict()
